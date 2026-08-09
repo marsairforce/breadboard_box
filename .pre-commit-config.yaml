@@ -24,6 +24,7 @@ repos:
         stages: [pre-commit]
       - id: check-json
         stages: [pre-commit]
+        exclude: '(^|/)\.vscode/extensions\.json$'
       - id: check-yaml
         stages: [pre-commit]
       - id: check-toml
@@ -31,6 +32,7 @@ repos:
       - id: pretty-format-json
         args: ["--autofix"]
         stages: [pre-commit]
+        exclude: '(^|/)\.vscode/extensions\.json$'
       - id: check-symlinks
       - id: detect-aws-credentials
         stages: [pre-commit]

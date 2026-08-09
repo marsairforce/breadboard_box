@@ -1,5 +1,16 @@
 # Changes
 
+## [1.1.7] - 2026-08-09
+
+### 🐛 Bug Fixes
+
+- Move interrupt controller to spi device.
+
+### 💼 Other
+
+- Add temperature sensor
+- Add light sensor
+
 ## [1.1.5] - 2026-08-07
 
 ### 🚀 Features

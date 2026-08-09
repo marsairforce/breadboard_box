@@ -3,39 +3,49 @@
 #include <Wire.h>
 #include <Adafruit_LiquidCrystal.h>
 #include <RTClib.h>
+#include <DHT.h>
 
 // Pin Assignments
 const int PIN_74HC148_GS = 2; // Interrupt Pin from 74HC148 /GS pin
 const int PIN_BUZZER = 3;
 
-// 74HC148 Address Output Pins
-const int PIN_148_A0 = 4;
-const int PIN_148_A1 = 5;
-const int PIN_148_A2 = 6;
+// Define DHT Sensor on A0
+#define PIN_DHT A0
+#define DHTTYPE DHT11
 
 // Encoder Pins (Moved DT from Pin 12 to A2 to clear SPI MISO)
-const int PIN_ENC_CLK = 8;
+const int PIN_ENC_CLK = A1;
 const int PIN_ENC_DT = A2;
-const int PIN_ENC_SW = A0;
+const int PIN_LIGHT_SENSOR = A3;
 
 // 74HC138 Decoder Address & Enable Pins
-const int PIN_DEC_A0 = 9;
-const int PIN_DEC_A1 = 10;
-const int PIN_DEC_A2 = A1;
-const int PIN_DEC_EN = A3; // Connect to 74HC138 Active-LOW Enable (E1 or E2)
+const int PIN_DEC_EN = 7; // Connect to 74HC138 Active-LOW Enable (E1 or E2)
+const int PIN_DEC_A0 = 8;
+const int PIN_DEC_A1 = 9;
+const int PIN_DEC_A2 = 10;
 
 // Decoder Channel Assignments
 const uint8_t CH_LED_LATCH = 0; // Y0 -> 595 RCLK (LEDs)
 const uint8_t CH_SW_LATCH = 1;  // Y1 -> 595 RCLK (Switches)
+const uint8_t CH_165_PL = 2;    // Y2 -> 165 /PL (Latch 74HC148 interrupts state)
+const uint8_t CH_125_OE = 3;    // Y3 -> 74HC125 /OE (Enable 74HC148 outputs)
 
 // I2C Devices (SDA = A4, SCL = A5)
 Adafruit_LiquidCrystal lcd(0);
 RTC_DS1307 rtc;
+DHT dht(PIN_DHT, DHTTYPE);
 const uint8_t EEPROM_I2C_ADDR = 0x50; // 24C64 with A0=GND, A1=GND, A2=GND
 
 volatile bool systemInterrupt = false;
 int lastClkState = HIGH;
 unsigned long lastRtcUpdate = 0;
+
+// Non-blocking timer variables
+unsigned long lastDHTRead = 0;
+const unsigned long DHT_INTERVAL = 2000; // Read every 2 seconds
+
+float currentTemp = 0.0;
+float currentHumidity = 0.0;
 
 void switchISR()
 {
@@ -98,26 +108,34 @@ void writeSwitch595(uint8_t value)
     pulseDecoderLatch(CH_SW_LATCH);
 }
 
-// Reads the 148 address only when stable to prevent reading mid-bounce
 uint8_t read148Channel()
 {
-    delayMicroseconds(50); // Allow hardware outputs to settle
+    // 1. Pulse Y2 LOW then HIGH to latch data from 138 into 165
+    digitalWrite(PIN_DEC_A0, (CH_165_PL & 0x01) ? HIGH : LOW);
+    digitalWrite(PIN_DEC_A1, (CH_165_PL & 0x02) ? HIGH : LOW);
+    digitalWrite(PIN_DEC_A2, (CH_165_PL & 0x04) ? HIGH : LOW);
+    delayMicroseconds(1);
+    digitalWrite(PIN_DEC_EN, LOW); // Latch parallel inputs
+    delayMicroseconds(1);
+    digitalWrite(PIN_DEC_EN, HIGH); // Release /PL so 165 can shift
 
-    uint8_t read1 = (!digitalRead(PIN_148_A2) << 2) |
-                    (!digitalRead(PIN_148_A1) << 1) |
-                    (!digitalRead(PIN_148_A0));
+    // 2. Select Y3 to enable 74HC125 onto MISO line
+    digitalWrite(PIN_DEC_A0, (CH_125_OE & 0x01) ? HIGH : LOW);
+    digitalWrite(PIN_DEC_A1, (CH_125_OE & 0x02) ? HIGH : LOW);
+    digitalWrite(PIN_DEC_A2, (CH_125_OE & 0x04) ? HIGH : LOW);
+    digitalWrite(PIN_DEC_EN, LOW); // Buffer active
 
-    delayMicroseconds(50); // Double-check after 50us to filter contact bounce
+    // 3. Perform SPI read (shifting enabled since /PL is HIGH)
+    uint8_t rawByte = SPI.transfer(0x00);
 
-    uint8_t read2 = (!digitalRead(PIN_148_A2) << 2) |
-                    (!digitalRead(PIN_148_A1) << 1) |
-                    (!digitalRead(PIN_148_A0));
+    // 4. Disable 74HC125 buffer
+    digitalWrite(PIN_DEC_EN, HIGH);
 
-    if (read1 == read2)
-    {
-        return read1;
-    }
-    return 0xFF; // Signal an unstable/invalid state
+    // Invert active-LOW outputs from 148
+    uint8_t inverted = ~rawByte;
+
+    // Shift high-order bits down to positions 0..2
+    return (inverted & 0x07);
 }
 
 int scanSwitchPanel()
@@ -140,14 +158,10 @@ int scanSwitchPanel()
     return found;
 }
 
-void handleButtonPress(int btnNum, int targetChannel, int freq)
+void handleButtonPress(int targetChannel)
 {
-    tone(PIN_BUZZER, freq, 40);
-    lcd.setCursor(0, 1);
-    lcd.print("Btn ");
-    lcd.print(btnNum);
-    lcd.print(" Pressed   ");
 
+    tone(PIN_BUZZER, 1600, 40);
     // Wait until this specific button channel is released
     unsigned long timeout = millis();
     while (digitalRead(PIN_74HC148_GS) == LOW && read148Channel() == targetChannel)
@@ -169,18 +183,33 @@ void displayTime()
     lcd.print(buf);
 }
 
+void updateDHTSensor()
+{
+    unsigned long currentMillis = millis();
+
+    if (currentMillis - lastDHTRead >= DHT_INTERVAL)
+    {
+        lastDHTRead = currentMillis;
+
+        float h = dht.readHumidity();
+        float t = dht.readTemperature(); // Celsius (pass true for Fahrenheit)
+
+        // Check if any reads failed before updating variables
+        if (!isnan(h) && !isnan(t))
+        {
+            currentHumidity = h;
+            currentTemp = t;
+        }
+    }
+}
 void setup()
 {
     pinMode(PIN_BUZZER, OUTPUT);
 
-    pinMode(PIN_148_A0, INPUT);
-    pinMode(PIN_148_A1, INPUT);
-    pinMode(PIN_148_A2, INPUT);
     pinMode(PIN_74HC148_GS, INPUT_PULLUP);
 
     pinMode(PIN_ENC_CLK, INPUT_PULLUP);
     pinMode(PIN_ENC_DT, INPUT_PULLUP);
-    pinMode(PIN_ENC_SW, INPUT_PULLUP);
 
     pinMode(PIN_DEC_A0, OUTPUT);
     pinMode(PIN_DEC_A1, OUTPUT);
@@ -207,6 +236,8 @@ void setup()
         rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
     }
 
+    dht.begin();
+
     writeSwitch595(0xFF);
     writeLED595(0x00);
 
@@ -222,13 +253,34 @@ int led_map = 0;
 void loop()
 {
     static int encoderPos = 0;
-    static unsigned long lastEncBtnPress = 0;
 
     // Non-blocking RTC update every second on line 0
     if (millis() - lastRtcUpdate >= 1000)
     {
         lastRtcUpdate = millis();
         displayTime();
+        updateDHTSensor();
+
+        // Print to LCD or Serial (Example for LCD)
+        lcd.setCursor(9, 0);
+        lcd.print("T:");
+        lcd.print((int)currentTemp);
+        lcd.print("C ");
+        lcd.print("H:");
+        lcd.print((int)currentHumidity);
+        lcd.print("%  ");
+
+        // light sensor
+
+                // Read 10-bit ADC value (0 to 1023)
+        int rawValue = analogRead(PIN_LIGHT_SENSOR);
+
+        // Convert raw reading to voltage (0.0V - 5.0V)
+        float voltage = rawValue * (5.0 / 1023.0);
+
+        lcd.setCursor(15, 1);
+        lcd.print(voltage, 2);
+        lcd.print("V ");
     }
 
     if (systemInterrupt)
@@ -285,33 +337,41 @@ void loop()
             }
             else if (channel == 6)
             {
-                handleButtonPress(1, 6, 1000);
+                lcd.setCursor(0, 1);
+                lcd.print("Btn 1 Pressed   ");
+
+                handleButtonPress(6);
             }
             else if (channel == 5)
             {
-                handleButtonPress(2, 5, 1200);
+                lcd.setCursor(0, 1);
+                lcd.print("Btn 2 Pressed   ");
+
+                handleButtonPress(5);
             }
             else if (channel == 4)
             {
-                handleButtonPress(3, 4, 1400);
+                lcd.setCursor(0, 1);
+                lcd.print("Btn 3 Pressed   ");
+
+                handleButtonPress(4);
             }
             else if (channel == 3)
             {
-                handleButtonPress(4, 3, 1600);
+                lcd.setCursor(0, 1);
+                lcd.print("Btn 4 Pressed   ");
+
+                handleButtonPress(3);
             }
-        }
-    }
+            else if (channel == 2)
+            {
+                // the switch on the rotary encoder is connected to channel 2 of the 74HC148
+                lcd.setCursor(0, 2);
+                lcd.print("Enc Btn Pressed! ");
+                tone(PIN_BUZZER, 2200, 40);
 
-    if (digitalRead(PIN_ENC_SW) == LOW && (millis() - lastEncBtnPress > 200))
-    {
-        lastEncBtnPress = millis();
-        lcd.setCursor(0, 2);
-        lcd.print("Enc Btn Pressed! ");
-        tone(PIN_BUZZER, 2200, 40);
-
-        while (digitalRead(PIN_ENC_SW) == LOW)
-        {
-            delay(10);
+                handleButtonPress(2);
+            }
         }
     }
 
